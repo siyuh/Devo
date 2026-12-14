@@ -155,6 +155,11 @@ def _sample_next_frame_core(model, prev_frame, condition, diffusion, num_steps=1
             'frame': condition['frame'],
             'species': condition['species']
         }
+    # Spatial model: the two slots of the microenvironment, and the concentration.
+    if condition.get('spatial') is not None:
+        model_kwargs['spatial'] = condition['spatial']
+    if condition.get('concentration') is not None:
+        model_kwargs['concentration'] = condition['concentration']
     # ---- Flow-matching ODE sampler: Euler integration of dx/dtau = v, ----
     # ---- from x0=noise (tau=0) to the target (tau=1), conditioned on source. ----
     # Mirrors the training call: integer timestep index ts=round(tau*(nT-1)),
@@ -190,27 +195,58 @@ def _sample_next_frame_core(model, prev_frame, condition, diffusion, num_steps=1
             _null_prev = _ns.detach()[None, :].to(prev_frame.dtype).expand_as(prev_frame).contiguous()
         prev = prev_frame.clone()
         dt = 1.0 / N
-        for k in range(N):
-            tau = k * dt
+        # DEVO_FM_SOLVER: 'euler' (default) or 'heun' (second order: two velocity evaluations per step).
+        solver = _os2.environ.get('DEVO_FM_SOLVER', 'euler')
+        if solver not in ('euler', 'heun'):
+            raise ValueError(f"DEVO_FM_SOLVER must be euler|heun, got {solver!r}")
+        # DEVO_FM_AMP: '' (default, fp32), 'bf16' (the model runs under bfloat16 autocast; the ODE state stays fp32) or
+        # 'tf32' (fp32 tensors, TF32 matrix products). Without the variable nothing is changed.
+        _amp = _os2.environ.get('DEVO_FM_AMP', '')
+        if _amp not in ('', 'bf16', 'tf32'):
+            raise ValueError(f"DEVO_FM_AMP must be bf16|tf32, got {_amp!r}")
+        _tf32_prev = torch.backends.cuda.matmul.allow_tf32
+        if _amp == 'tf32':
+            torch.backends.cuda.matmul.allow_tf32 = True
+        # DEVO_FM_CACHE=1: the conditioning that does not depend on the ODE step (projection of the source cell,
+        # embeddings of the conditions; denoiseModel._static_condition) is computed once per batch. One cache per
+        # distinct (source, conditions) input, because the guidance branches below call the model with other inputs.
+        _use_cache = _os2.environ.get('DEVO_FM_CACHE', '0') == '1'
+
+        def _with_cache(mk):
+            return dict(mk, cond_cache={}) if _use_cache else mk
+        model_kwargs = _with_cache(model_kwargs)
+        if _mk_unc is not None:
+            _mk_unc = _with_cache(_mk_unc)
+        _mk_null = _with_cache(model_kwargs) if _src_w != 1.0 else None
+
+        def _call(prev_, x_, ts_, mk_):
+            if _amp == 'bf16':
+                with torch.autocast('cuda', dtype=torch.bfloat16):
+                    v_ = wrapped(prev_, x_, ts_, **mk_)
+                v_ = v_.float()
+            else:
+                v_ = wrapped(prev_, x_, ts_, **mk_)
+            return v_[:, : x_.shape[1]] if v_.shape[1] == 2 * x_.shape[1] else v_
+
+        def _velocity(x, tau):
             ts_idx = int(round(tau * (nT - 1)))
             ts = torch.full((x.shape[0],), ts_idx, dtype=torch.long, device=device)
-            v = wrapped(prev, x, ts, **model_kwargs)
-            if v.shape[1] == 2 * x.shape[1]:
-                v = v[:, : x.shape[1]]
+            v = _call(prev, x, ts, model_kwargs)
             if _mk_unc is not None:
-                v_u = wrapped(prev, x, ts, **_mk_unc)
-                if v_u.shape[1] == 2 * x.shape[1]:
-                    v_u = v_u[:, : x.shape[1]]
+                v_u = _call(prev, x, ts, _mk_unc)
                 v = v_u + _cfg_w * (v - v_u)
             # SOURCE GUIDANCE (DEVO_CFG_SRC_SCALE=w, 2026-10-12; default 1 = off, unchanged). v = v_null + w * (v_src - v_null), where v_null is the
             # velocity with the source cell replaced by the model's learned null-source token. w > 1 strengthens the dependence of a generated cell
             # on ITS OWN source cell, which counters the averaging over cell types that puts generated cells into one central cluster.
             # Valid only for checkpoints trained with source dropout on all rows (--p_source_drop > 0), so that the null branch was trained.
             if _src_w != 1.0:
-                v_n = wrapped(_null_prev, x, ts, **model_kwargs)
-                if v_n.shape[1] == 2 * x.shape[1]:
-                    v_n = v_n[:, : x.shape[1]]
+                v_n = _call(_null_prev, x, ts, _mk_null)
                 v = v_n + _src_w * (v - v_n)
+            return v
+
+        for k in range(N):
+            tau = k * dt
+            v = _velocity(x, tau)
             # DEVO_FM_STOP_T (2026-10-12, env-gated, default 1.0 = unchanged): at tau >= STOP_T jump to the model's own estimate of the clean cell,
             # x1 = x_tau + (1 - tau) v (the identity of the linear path, gaussian_diffusion.py:801), and stop. That estimate is a posterior MEAN given
             # the partly formed sample: it keeps what the sample has already decided (cell identity) and averages out the per-gene noise of the
@@ -218,7 +254,12 @@ def _sample_next_frame_core(model, prev_frame, condition, diffusion, num_steps=1
             if tau >= _stop_t - 1e-9:
                 x = x + (1.0 - tau) * v
                 break
-            x = x + dt * v
+            if solver == 'heun':
+                v2 = _velocity(x + dt * v, (k + 1) * dt)
+                x = x + dt * 0.5 * (v + v2)
+            else:
+                x = x + dt * v
+        torch.backends.cuda.matmul.allow_tf32 = _tf32_prev
         # DEVO_STEP_SCALE (2026-10-13, env-gated, default 1.0 = unchanged): per cell, keep only a fraction s of the predicted change from the source
         # cell, x <- source + s * (x - source). Test of whether the too-long first step (1.15x the real change on organoids) drives the rollout error.
         _ss = float(_os2.environ.get('DEVO_STEP_SCALE', '1.0'))
@@ -256,7 +297,7 @@ def _sample_next_frame_core(model, prev_frame, condition, diffusion, num_steps=1
 def sample_sequence(model, 
                     start_scvideo, start_stage, start_stage_u, start_frame, start_species, start_growthfactor, start_disease, start_drug,
                     to_generate_frame,to_generate_stage,to_generate_stage_u, to_generate_species,to_generate_disease,to_generate_growthfactor,to_generate_drug,
-                    diffusion, num_steps=1000, use_ddim=True):
+                    diffusion, num_steps=1000, use_ddim=True, start_spatial=None, to_generate_spatial=None):
     """
     Generate a sequence of frames [start_t, ..., end_t-1] using the diffusion model.
     
@@ -289,6 +330,9 @@ def sample_sequence(model,
             'disease': torch.cat([start_disease, to_generate_disease[:,t]],dim=-1) ,
             'drug': torch.cat([start_drug, to_generate_drug[:,t]],dim=-1) ,
         }
+        # Spatial model: [slot of the source | slot of the target] (start_spatial, to_generate_spatial[:, t])
+        if to_generate_spatial is not None:
+            condition['spatial'] = torch.cat([start_spatial, to_generate_spatial[:,t]],dim=-1)
         
         generated = sample_next_frame(
             model=model,
@@ -310,6 +354,8 @@ def sample_sequence(model,
         start_growthfactor = to_generate_growthfactor[:,t]
         start_disease = to_generate_disease[:,t]
         start_drug = to_generate_drug[:,t]
+        if to_generate_spatial is not None:
+            start_spatial = to_generate_spatial[:,t]
         
 
     return torch.cat(generated_frames, dim=1)  # [B, T_generated, D]

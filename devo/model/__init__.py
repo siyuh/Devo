@@ -30,7 +30,23 @@ def get_lr_scheduler(optimizer, name, **kwargs):
     else:
         raise NotImplementedError(name)
     
+# Spatial variants that were explored and are not part of the released model (FiLM niche modulation, a niche token,
+# neighbour-cell tokens). An argument dict that carries one of them set to True, or one of their environment switches,
+# is refused, so that a different model is never built without a message.
+_REMOVED_SPATIAL_ARGS = ('spatial_film', 'spatial_token', 'spatial_nbr_token')
+_REMOVED_SPATIAL_ENV = ('DEVO_FM_NBR_CT', 'DEVO_FM_NBR_RECON', 'DEVO_FM_NBR_RECON_ON')
+
+
+def _check_removed_spatial_options(args):
+    on = [k for k in _REMOVED_SPATIAL_ARGS if args.get(k)]
+    on += [k for k in _REMOVED_SPATIAL_ENV if os.environ.get(k, '0') not in ('', '0')]
+    if on:
+        raise ValueError(f"removed spatial option(s) {on}: the Devo spatial model uses only the additive "
+                         "embedding of the neighbour mean (spatial_dim, non_spatial)")
+
+
 def get_models(args):
+    _check_removed_spatial_options(args)
     # DEVO_LATENT (2026-10-13): when set, the flow model is built in a K-dim latent space and wrapped with an encoder/decoder (devo/latent.py).
     from devo.latent import wrap_if_latent
     return wrap_if_latent(lambda g: _build_denoise(args, g), args)
@@ -59,6 +75,13 @@ def _build_denoise(args, num_gene):
                 residual_input_split = args.get('residual_input_split', False),
                 learn_sigma_bio = args.get('learn_sigma_bio', False),
                 sigma_bio_mode = args.get('sigma_bio_mode', 'global'),
+                # Spatial model (aging brain, lung): see denoiseModel. Without 'spatial_dim' the model is the non-spatial one.
+                spatial_dim = args.get('spatial_dim'),
+                spatial_embed_dim = args['hidden_sizes'],
+                non_spatial = args.get('non_spatial', False),
+                fm_dropout = args.get('fm_dropout'),
+                # The spatial models have no null-source token (they were trained without source dropout).
+                null_source = args.get('null_source', args.get('spatial_dim') is None),
             )
 
     

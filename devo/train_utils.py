@@ -299,7 +299,12 @@ class TrainLoop:
         zinb_n_genes=1925,
         p_source_drop=0.0,
         p_source_drop_known=0.0,
+        dataloader=None,
     ):
+        # dataloader: an externally built loader that replaces the zarr loader of the package (the spatial models read a
+        # compact .npy store). Its batches come from devo.dataset.custom_collate and already hold the label embeddings,
+        # so the gather of embeddings on the GPU (DEVO_GPU_EMBED) is skipped for it.
+        self.external_loader = dataloader
         # lambda_contrastive:  weight on InfoNCE-style loss that pulls predicted
         #   target toward its own source's real target and pushes away from other
         #   sources' real targets in the batch. Only active when T > 2 (needs the
@@ -871,7 +876,7 @@ class TrainLoop:
         materializing/stacking/transferring ~400 MB of float embeddings per batch in the
         worker. Identical result to the CPU path (same matrices, same indices). Default ON;
         no-op when DEVO_GPU_EMBED=0 (the tensors are already the embeddings)."""
-        if os.environ.get('DEVO_GPU_EMBED', '1').strip() == '0':
+        if os.environ.get('DEVO_GPU_EMBED', '1').strip() == '0' or self.external_loader is not None:
             return stage, species, growthfactor, disease, drug
         if getattr(self, '_gpu_emb_mats', None) is None:
             ds = self._emb_ds                                   # set where the loader is created
@@ -977,7 +982,9 @@ class TrainLoop:
             and not (_stop_step and self.step + self.resume_step >= _stop_step)
         ):
             
-            if self.finetune: 
+            if self.external_loader is not None:
+                loader = self.external_loader
+            elif self.finetune: 
                 loader = get_mixed_zarr_dataloader(
                                                    self.mixing_ratio,
                                                    batch_size=self.batch_size,
@@ -1200,6 +1207,14 @@ class TrainLoop:
         else:
             video,frame,stage, species, growthfactor,disease,drug,stage_u, videos_mask,frame_mask = batch_data
             real_cell_type = None
+        # Spatial batch (devo.dataset.custom_collate on samples of a spatial store): a 12th element, a dict with
+        # 'spatial' [B, T, spatial_dim] (the slot of every frame), 'concentration' [B, T] and 'mask' [B, T, G].
+        _extra = batch_data[11] if len(batch_data) >= 12 else None
+        if _extra is not None:
+            if self.random_frame_pairs or self.scheduled_sampling_enabled or self.recursive_unroll_depth >= 1 \
+                    or self.shuffle_targets or self.shuffle_targets_within_ct or self.heldout_ct is not None:
+                raise RuntimeError("a spatial batch is supported for adjacent pairs only (no random pairs, scheduled "
+                                   "sampling, recursive unroll, target shuffle or held-out cell types)")
 
         # Held-out CTs are species-scoped, so keep the RAW species label-indices before
         # _gpu_emb replaces them with embedding vectors. Species is constant along a
@@ -1850,6 +1865,11 @@ class TrainLoop:
                     'drug': concat_prev_curr(micro_cond_drug),
                     'zero_mask': zero_mask                                # [B*T, D]
                 }
+                if _extra is not None:
+                    # the model reads 'spatial' and 'concentration'; 'mask' is carried for completeness
+                    for _k in ('concentration', 'spatial', 'mask'):
+                        _v = _extra.get(_k)
+                        model_kwargs[_k] = concat_prev_curr(_v[i : i + self.microbatch].to(dist_util.dev())) if _v is not None else None
             
 
             
@@ -2384,6 +2404,15 @@ class TrainLoop:
         save_checkpoint(0, self.mp_trainer.master_params if self.mp_trainer else self.model.parameters())
         for rate, params in zip(self.ema_rate, self.ema_params):
             save_checkpoint(rate, params)
+
+        # DEVO_KEEP_CKPT=N (default off): every N steps also keep a copy of model.pt under the name ckpt_<step>.pt.
+        # These are the file names of the spatial models (aging brain, lung). The content equals model_step<step>.pt.
+        _keep = int(os.environ.get('DEVO_KEEP_CKPT', '0'))
+        if _keep and self.accelerator.is_main_process and global_step % _keep == 0:
+            import shutil
+            _src = os.path.join(self.resume_checkpoint, "model.pt")
+            if os.path.exists(_src):
+                shutil.copyfile(_src, os.path.join(self.resume_checkpoint, f"ckpt_{global_step:06d}.pt"))
 
         if not dist.is_available() or not dist.is_initialized() or dist.get_rank() == 0:
             opt_filename = f"opt{(self.step+self.resume_step):06d}.pt"

@@ -97,7 +97,15 @@ def custom_collate(batch, max_len = 2, train_mode = True):
     _dyn = os.environ.get('DEVO_DYNAMIC_MAXLEN', '1').strip() != '0'
     if _dyn:
         max_len = max(b[0].shape[0] for b in batch)   # b[0] = video, shape [T, D]
-    if train_mode:
+    # Spatial sample (11 fields): (video, frame, stage, species, growth factor, disease, drug, stage_u, mask, spatial,
+    # concentration). The batch has the 11 fields of a non-spatial training batch (cell type labels = None) and a 12th
+    # field, a dict with 'spatial' [B, T, spatial_dim], 'concentration' [B, T] and 'mask' [B, T, G] (see TrainLoop).
+    _spatial_sample = len(batch[0]) == 11
+    if _spatial_sample and not train_mode:
+        raise NotImplementedError("spatial samples are collated in training mode only")
+    if _spatial_sample:
+        videos, frames, stage_embs, species_embs, gf_embs, disease_embs, drug_embs, stage_us, masks, spatials, concentrations = zip(*batch)
+    elif train_mode:
         videos, frames, stage_embs, species_embs, gf_embs, disease_embs, drug_embs, stage_us, real_cell_type = zip(*batch)
         padded_real_cell_type_label, _ = zip(*[pad_string_array(r, max_len, return_mask=True) for r in real_cell_type])
     else:
@@ -127,6 +135,26 @@ def custom_collate(batch, max_len = 2, train_mode = True):
     padded_disease, disease_mask = zip(*[pad_tensor(disease, max_len, return_mask=True) for disease in disease_embs])
     padded_drug, drug_mask = zip(*[pad_tensor(drug, max_len, return_mask=True) for drug in drug_embs])
     
+
+    if _spatial_sample:
+        padded_spatials, _ = zip(*[pad_tensor(x, max_len, return_mask=True) for x in spatials])
+        padded_masks, _ = zip(*[pad_tensor(x, max_len, return_mask=True) for x in masks])
+        padded_concs, _ = zip(*[pad_tensor(x, max_len, return_mask=True) for x in concentrations])
+        return (
+            torch.stack(padded_videos),
+            torch.stack(padded_frames),
+            torch.stack(padded_stage),
+            torch.stack(padded_species),
+            torch.stack(padded_gf),
+            torch.stack(padded_disease),
+            torch.stack(padded_drug),
+            torch.stack(padded_stage_us),
+            torch.stack(videos_mask),
+            torch.stack(frame_mask),
+            None,                                     # no cell type labels
+            {'spatial': torch.stack(padded_spatials), 'concentration': torch.stack(padded_concs),
+             'mask': torch.stack(padded_masks)},
+        )
 
     if train_mode:
         return (
