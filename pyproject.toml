@@ -23,7 +23,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# only for building label embeddings and data stores (devo/preprocess_utils.py, notebook/)
+# only for devo/preprocess_utils.py (gene mapping, label embeddings)
 preprocess = ["openai", "sentence-transformers", "mygene", "matplotlib"]
 # optional training losses and codecs that are off by default
 extras = ["geomloss", "scvi-tools"]

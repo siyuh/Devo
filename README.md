@@ -5,7 +5,8 @@ description of a target condition (stage, species, disease, drug, cell-type labe
 neighbourhood of each cell), it generates the cells of the target condition. This repository holds the model package
 `devo`. One version of the package trains and samples every model in the paper.
 
-The code that produces the figures of the paper is in a separate repository,
+All analysis code of the paper (data preparation, including the notebooks that build the training stores and the
+label embeddings, training and inference launchers, scoring and figures) is in a separate repository,
 [zhoujt1994/devo_paper](https://github.com/zhoujt1994/devo_paper). Its pipelines import this package.
 
 ## Install
@@ -14,7 +15,7 @@ The code that produces the figures of the paper is in a separate repository,
 git clone https://github.com/siyuh/Devo.git
 cd Devo
 pip install -e .                 # core: training and sampling
-pip install -e ".[preprocess]"   # also: label embeddings and data-store notebooks
+pip install -e ".[preprocess]"   # also: devo/preprocess_utils.py (gene mapping, label embeddings)
 pip install -e ".[extras]"       # also: optional losses and codecs that are off by default
 ```
 
@@ -33,7 +34,6 @@ so sampling needs a GPU.
 | `devo/sample_utils.py` | `sample_next_frame` and `sample_sequence` (one step and autoregressive rollout) |
 | `devo/dataset.py` | zarr data loaders and `custom_collate` |
 | `devo/preprocess_utils.py` | label rephrasing and embedding; needs the environment variable `OPENAI_API_KEY` |
-| `notebook/` | preparation of training stores and label embeddings |
 | `datasets/` | label-embedding tables, and the description of the lung store |
 | `docs/LATENT_MODEL.md` | description of the latent codec |
 | `tests/equivalence/` | the check against the two earlier code versions (see below) |
